@@ -1,0 +1,444 @@
+#!/usr/bin/env bash
+# Antigravity CLI Statusline — Gruvbox single-line status bar
+# Reads status JSON from stdin, outputs a colored single line to stdout.
+# Dependencies: bash, jq, git (optional)
+# Works on macOS / Linux / Windows (Git Bash / MSYS2).
+
+set -uo pipefail
+
+# ============================================================================
+# Gruvbox Dark palette (truecolor ANSI)
+# Literal ESC so final printf '%s' renders colors cleanly.
+# ============================================================================
+C_RST=$'\033[0m'
+C_DIM=$'\033[2m'
+C_YELLOW=$'\033[38;2;215;153;33m'
+C_AQUA=$'\033[38;2;104;157;106m'
+C_BLUE=$'\033[38;2;69;133;136m'
+C_PURPLE=$'\033[38;2;177;98;134m'
+C_GREEN=$'\033[38;2;152;151;26m'
+C_RED=$'\033[38;2;204;36;29m'
+
+dim()    { printf '%s' "${C_DIM}$1${C_RST}"; }
+yellow() { printf '%s' "${C_YELLOW}$1${C_RST}"; }
+aqua()   { printf '%s' "${C_AQUA}$1${C_RST}"; }
+blue()   { printf '%s' "${C_BLUE}$1${C_RST}"; }
+purple() { printf '%s' "${C_PURPLE}$1${C_RST}"; }
+green()  { printf '%s' "${C_GREEN}$1${C_RST}"; }
+red()    { printf '%s' "${C_RED}$1${C_RST}"; }
+
+strip_cr() {
+  printf '%s' "${1//$'\r'/}"
+}
+
+is_uint() {
+  case "${1:-}" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Format token window size: 1048576 → 1M, 1500000 → 1.5M, 200000 → 200k
+fmt_tokens() {
+  local n="${1:-0}"
+  if ! is_uint "$n"; then
+    printf '%s' '?'
+    return
+  fi
+  if [ "$n" -ge 1000000 ]; then
+    if [ $(( n % 1048576 )) -eq 0 ]; then
+      printf '%sM' "$(( n / 1048576 ))"
+    else
+      local tenths=$(( (n * 10 + 500000) / 1000000 ))
+      local whole=$(( tenths / 10 ))
+      local frac=$(( tenths % 10 ))
+      if [ "$frac" -eq 0 ]; then
+        printf '%sM' "$whole"
+      else
+        printf '%s.%sM' "$whole" "$frac"
+      fi
+    fi
+  elif [ "$n" -ge 1000 ]; then
+    printf '%sk' "$(( (n + 500) / 1000 ))"
+  else
+    printf '%s' "$n"
+  fi
+}
+
+# Parse git --shortstat text → "INS DEL" (missing side counts as 0)
+parse_shortstat() {
+  local stat ins=0 del=0 n
+  stat=$(strip_cr "${1:-}")
+  n=$(printf '%s' "$stat" | sed -n 's/.* \([0-9][0-9]*\) insertion.*/\1/p' 2>/dev/null || true)
+  n=$(strip_cr "$n")
+  is_uint "$n" && ins="$n"
+  n=$(printf '%s' "$stat" | sed -n 's/.* \([0-9][0-9]*\) deletion.*/\1/p' 2>/dev/null || true)
+  n=$(strip_cr "$n")
+  is_uint "$n" && del="$n"
+  printf '%s %s' "$ins" "$del"
+}
+
+normalize_path() {
+  local p
+  p=$(strip_cr "${1:-}")
+  p=$(printf '%s' "$p" | tr '\134' '/')
+  case "$p" in
+    [A-Za-z]:/) ;;
+    */) p="${p%/}" ;;
+  esac
+  printf '%s' "$p"
+}
+
+path_basename() {
+  local p
+  p=$(normalize_path "${1:-}")
+  if [ -z "$p" ]; then
+    printf '%s' ''
+    return
+  fi
+  case "$p" in
+    */*) printf '%s' "${p##*/}" ;;
+    *)   printf '%s' "$p" ;;
+  esac
+}
+
+# --- Read JSON from stdin ---
+JSON=$(cat 2>/dev/null || true)
+JSON=$(strip_cr "$JSON")
+if [ -z "$JSON" ]; then
+  printf '%s\n' "$(dim 'no data')"
+  exit 0
+fi
+
+# --- Extract fields in a single jq pass ---
+extract() {
+  { printf '%s\n' "$JSON" | jq -r '
+    def q_live(w):
+      (w | type) == "object"
+      and (w.remaining_fraction | type) == "number"
+      and ((w.reset_in_seconds | type) != "number" or w.reset_in_seconds > 0);
+    def q_used_pct(w):
+      if q_live(w) then
+        (((1 - w.remaining_fraction) * 100 + 0.5) | floor | if . < 0 then 0 elif . > 100 then 100 else . end | tostring)
+      else "null"
+      end;
+    def q_left(w):
+      if q_live(w) and (w.reset_in_seconds | type) == "number" then
+        (w.reset_in_seconds | floor | tostring)
+      else "null"
+      end;
+    def is_gemini:
+      ((.model.id // .model.display_name // "") | ascii_downcase | contains("gemini"));
+    def strip_effort(s):
+      s | sub(" \\((minimal|low|medium|high|xhigh|max)\\)$"; ""; "i");
+
+    (.cycle_mode // ""),
+    (strip_effort(.model.display_name // "")),
+    (.model.id // ""),
+    (.model.effort // .effort.level // ""),
+    (.workspace.current_dir // .cwd // ""),
+    ((.context_window.context_window_size // "null") | tostring),
+    ((.context_window.current_usage.input_tokens // "null") | tostring),
+    ((.context_window.current_usage.cache_creation_input_tokens // "null") | tostring),
+    ((.context_window.current_usage.cache_read_input_tokens // "null") | tostring),
+    (
+      if (.context_window.used_percentage | type) == "number"
+      then (.context_window.used_percentage + 0.5 | floor | tostring)
+      else "null"
+      end
+    ),
+    q_used_pct(if is_gemini then .quota["gemini-5h"] else .quota["3p-5h"] end),
+    q_left(if is_gemini then .quota["gemini-5h"] else .quota["3p-5h"] end),
+    q_used_pct(if is_gemini then .quota["gemini-weekly"] else .quota["3p-weekly"] end),
+    q_left(if is_gemini then .quota["gemini-weekly"] else .quota["3p-weekly"] end)
+  ' 2>/dev/null | tr -d '\r'; } || printf '%s\n' '' '' '' '' '' 'null' 'null' 'null' 'null' 'null' 'null' 'null' 'null' 'null'
+}
+
+{
+  read -r cycle_mode
+  read -r model_name
+  read -r model_id
+  read -r effort_level
+  read -r current_dir
+  read -r ctx_size
+  read -r input_tokens
+  read -r cache_create
+  read -r cache_read
+  read -r ctx_pct_raw
+  read -r q5_pct
+  read -r q5_left
+  read -r q7_pct
+  read -r q7_left
+} < <(extract)
+
+cycle_mode=$(strip_cr "${cycle_mode:-}")
+model_name=$(strip_cr "${model_name:-}")
+model_id=$(strip_cr "${model_id:-}")
+effort_level=$(strip_cr "${effort_level:-}")
+current_dir=$(normalize_path "${current_dir:-}")
+ctx_size=$(strip_cr "${ctx_size:-}")
+input_tokens=$(strip_cr "${input_tokens:-}")
+cache_create=$(strip_cr "${cache_create:-}")
+cache_read=$(strip_cr "${cache_read:-}")
+ctx_pct_raw=$(strip_cr "${ctx_pct_raw:-}")
+q5_pct=$(strip_cr "${q5_pct:-}")
+q5_left=$(strip_cr "${q5_left:-}")
+q7_pct=$(strip_cr "${q7_pct:-}")
+q7_left=$(strip_cr "${q7_left:-}")
+
+# ============================================================================
+# Icons (Nerd Font PUA via octal UTF-8 for Bash 3.2 compatibility)
+# ============================================================================
+DSEP="$(dim '·')"
+MINUS='−' # U+2212
+
+EFFORT_ICON=$(printf '\363\260\247\221')    # U+F09D1 nf-md-brain
+GIT_ICON=$(printf '\357\220\230')           # U+F418  nf-oct-git_branch
+CTX_ICON_EMPTY=$(printf '\363\260\241\263') # U+F0873 nf-md-gauge_empty
+CTX_ICON_LOW=$(printf '\363\260\241\265')   # U+F0875 nf-md-gauge_low
+CTX_ICON_MID=$(printf '\363\260\212\232')   # U+F029A nf-md-gauge
+CTX_ICON_FULL=$(printf '\363\260\241\264')  # U+F0874 nf-md-gauge_full
+Q5_ICON=$(printf '\363\260\205\220')        # U+F0150 nf-md-clock_outline
+Q7_ICON=$(printf '\363\260\203\255')        # U+F00ED nf-md-calendar
+
+# ============================================================================
+# 1. Cycle mode (auto / plan / ask / ...)
+# ============================================================================
+seg_mode=""
+if [ -n "$cycle_mode" ]; then
+  seg_mode="$(yellow "$cycle_mode")"
+fi
+
+# ============================================================================
+# 2. Model
+# ============================================================================
+seg_model=""
+model_short=""
+if [ -n "$model_name" ] && [ "$model_name" != "null" ]; then
+  model_short="$model_name"
+elif [ -n "$model_id" ] && [ "$model_id" != "null" ]; then
+  model_short="$model_id"
+fi
+[ -n "$model_short" ] && seg_model="$(blue "$model_short")"
+
+# ============================================================================
+# 3. Effort level
+# ============================================================================
+seg_effort=""
+effort_lc=$(printf '%s' "$effort_level" | tr '[:upper:]' '[:lower:]')
+case "$effort_lc" in
+  minimal) seg_effort=$(dim "${EFFORT_ICON} min") ;;
+  low)     seg_effort=$(dim "${EFFORT_ICON} low") ;;
+  medium)  seg_effort=$(dim "${EFFORT_ICON} med") ;;
+  high)    seg_effort=$(dim "${EFFORT_ICON} high") ;;
+  xhigh)   seg_effort=$(dim "${EFFORT_ICON} xhigh") ;;
+  max)     seg_effort=$(dim "${EFFORT_ICON} max") ;;
+esac
+
+# ============================================================================
+# 4. Directory basename
+# ============================================================================
+seg_dir=""
+dir_base=$(path_basename "$current_dir")
+[ -n "$dir_base" ] && seg_dir="$(aqua "$dir_base")"
+
+# ============================================================================
+# 5. Git branch + upstream ahead/behind + working-tree diff lines
+# ============================================================================
+seg_git_lines=""
+if [ -n "$current_dir" ]; then
+  if git_status=$(GIT_OPTIONAL_LOCKS=0 git -C "$current_dir" status --porcelain=v2 --branch --untracked-files=no 2>/dev/null); then
+    branch="" oid="" ahead=0 behind=0
+    while IFS= read -r line; do
+      line="${line%$'\r'}"
+      case "$line" in
+        '# branch.oid '*)  oid="${line#\# branch.oid }" ;;
+        '# branch.head '*) branch="${line#\# branch.head }" ;;
+        '# branch.ab '*)
+          ab="${line#\# branch.ab }"
+          read -r ab_a ab_b <<EOF
+$ab
+EOF
+          ab_a="${ab_a#+}"
+          ab_b="${ab_b#-}"
+          is_uint "${ab_a:-}" && ahead="$ab_a"
+          is_uint "${ab_b:-}" && behind="$ab_b"
+          ;;
+      esac
+    done <<EOF
+$git_status
+EOF
+
+    seg_git=""
+    if [ -n "$branch" ] && [ "$branch" != "(detached)" ]; then
+      seg_git="$(purple "${GIT_ICON} $branch")"
+    elif [ -n "$oid" ] && [ "$oid" != "(initial)" ]; then
+      seg_git="$(purple "${GIT_ICON} ${oid:0:7}")"
+    fi
+
+    if [ -n "$seg_git" ]; then
+      [ "$ahead" -gt 0 ]  && seg_git+=" $(dim "↑${ahead}")"
+      [ "$behind" -gt 0 ] && seg_git+=" $(dim "↓${behind}")"
+    fi
+
+    if [ "$oid" = "(initial)" ]; then
+      diff_base=$(git -C "$current_dir" hash-object -t tree /dev/null 2>/dev/null || true)
+      diff_base=$(strip_cr "$diff_base")
+    else
+      diff_base=HEAD
+    fi
+
+    lines_added=0
+    lines_removed=0
+    if [ -n "$diff_base" ]; then
+      diff_stat=$(GIT_OPTIONAL_LOCKS=0 git -C "$current_dir" diff "$diff_base" --shortstat 2>/dev/null || true)
+      read -r lines_added lines_removed <<EOF
+$(parse_shortstat "$diff_stat")
+EOF
+      is_uint "${lines_added:-}" || lines_added=0
+      is_uint "${lines_removed:-}" || lines_removed=0
+    fi
+
+    seg_lines=""
+    if [ "$lines_added" -gt 0 ]; then
+      seg_lines+=$(green "+${lines_added}")
+    fi
+    if [ "$lines_removed" -gt 0 ]; then
+      [ -n "$seg_lines" ] && seg_lines+=" "
+      seg_lines+=$(red "${MINUS}${lines_removed}")
+    fi
+
+    if [ -n "$seg_git" ] && [ -n "$seg_lines" ]; then
+      seg_git_lines="$seg_git $seg_lines"
+    elif [ -n "$seg_git" ]; then
+      seg_git_lines="$seg_git"
+    fi
+  fi
+fi
+
+# ============================================================================
+# 6. Context window usage
+# ============================================================================
+seg_ctx=""
+context_limit=""
+if is_uint "$ctx_size" && [ "$ctx_size" -gt 0 ]; then
+  context_limit="$ctx_size"
+fi
+
+used=""
+if is_uint "$input_tokens"; then
+  cc=0 cr=0
+  is_uint "$cache_create" && cc="$cache_create"
+  is_uint "$cache_read" && cr="$cache_read"
+  used=$(( input_tokens + cc + cr ))
+fi
+
+pct_int=""
+if [ -n "$used" ] && [ -n "$context_limit" ] && [ "$context_limit" -gt 0 ]; then
+  pct_int=$(( (used * 100 + context_limit / 2) / context_limit ))
+elif is_uint "$ctx_pct_raw"; then
+  pct_int="$ctx_pct_raw"
+  if [ -n "$context_limit" ] && [ "$context_limit" -gt 0 ]; then
+    used=$(( (context_limit * pct_int + 50) / 100 ))
+  fi
+fi
+
+ctx_icon_for_pct() {
+  local p="$1"
+  if ! is_uint "$p"; then
+    printf '%s' "$CTX_ICON_EMPTY"
+  elif [ "$p" -lt 30 ]; then
+    printf '%s' "$CTX_ICON_EMPTY"
+  elif [ "$p" -lt 55 ]; then
+    printf '%s' "$CTX_ICON_LOW"
+  elif [ "$p" -lt 85 ]; then
+    printf '%s' "$CTX_ICON_MID"
+  else
+    printf '%s' "$CTX_ICON_FULL"
+  fi
+}
+
+if [ -n "$used" ] && [ -n "$pct_int" ] && [ -n "$context_limit" ] && [ "$context_limit" -gt 0 ]; then
+  remaining=$(( context_limit - used ))
+  [ "$remaining" -lt 0 ] && remaining=0
+
+  warn_thr=$(( context_limit * 15 / 100 ))
+  [ "$warn_thr" -lt 30000 ] && warn_thr=30000
+  danger_thr=$(( context_limit * 8 / 100 ))
+  [ "$danger_thr" -lt 15000 ] && danger_thr=15000
+
+  ctx_icon=$(ctx_icon_for_pct "$pct_int")
+  ctx_label="${ctx_icon} ${pct_int}%/$(fmt_tokens "$context_limit")"
+  if [ "$remaining" -lt "$danger_thr" ]; then
+    seg_ctx=$(red "$ctx_label")
+  elif [ "$remaining" -lt "$warn_thr" ]; then
+    seg_ctx=$(yellow "$ctx_label")
+  else
+    seg_ctx=$(dim "$ctx_label")
+  fi
+elif [ -n "$pct_int" ]; then
+  ctx_icon=$(ctx_icon_for_pct "$pct_int")
+  seg_ctx=$(dim "${ctx_icon} ${pct_int}%")
+fi
+
+# ============================================================================
+# 7. Quota windows (5h / weekly, used percentage + countdown)
+# ============================================================================
+fmt_left() {
+  local s="$1"
+  if [ "$s" -lt 3600 ]; then
+    local m=$(( s / 60 ))
+    [ "$m" -lt 1 ] && m=1
+    printf '%sm' "$m"
+  elif [ "$s" -lt 86400 ]; then
+    printf '%sh%sm' "$(( s / 3600 ))" "$(( (s % 3600) / 60 ))"
+  else
+    printf '%sd%sh' "$(( s / 86400 ))" "$(( (s % 86400) / 3600 ))"
+  fi
+}
+
+quota_window() {
+  local icon="$1" pct="$2" left="$3" label
+  is_uint "$pct" || return 0
+  label="${icon} ${pct}%"
+  if [ "$pct" -ge 90 ]; then
+    label=$(red "$label")
+  elif [ "$pct" -ge 70 ]; then
+    label=$(yellow "$label")
+  else
+    label=$(dim "$label")
+  fi
+  is_uint "$left" && label+=" $(dim "$(fmt_left "$left")")"
+  printf '%s' "$label"
+}
+
+seg_quota=$(quota_window "$Q5_ICON" "$q5_pct" "$q5_left")
+seg_q7=$(quota_window "$Q7_ICON" "$q7_pct" "$q7_left")
+if [ -n "$seg_q7" ]; then
+  seg_quota="${seg_quota:+$seg_quota  }$seg_q7"
+fi
+
+# ============================================================================
+# Assemble single line
+# model · effort · mode · dir ·  branch ↑a ↓b +N −M · 󰡳 7%/1M · 󰅐 35% 3h39m  󰃭 10% 6d22h
+# ============================================================================
+out=""
+append_seg() {
+  local s="$1"
+  [ -z "$s" ] && return
+  if [ -z "$out" ]; then
+    out="$s"
+  else
+    out+=" $DSEP $s"
+  fi
+}
+
+append_seg "$seg_model"
+append_seg "$seg_effort"
+append_seg "$seg_mode"
+append_seg "$seg_dir"
+append_seg "$seg_git_lines"
+append_seg "$seg_ctx"
+append_seg "$seg_quota"
+
+printf '%s\n' "$out"
