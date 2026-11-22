@@ -1,0 +1,24 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check syntax
+        run: bash -n statusline.sh tests/run.sh
+
+      - name: Run ShellCheck
+        run: shellcheck statusline.sh tests/run.sh
+
+      - name: Run smoke tests
+        run: bash tests/run.sh

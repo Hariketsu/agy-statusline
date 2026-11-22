@@ -30,6 +30,8 @@ winget install jqlang.jq
 ### 2. Install the script
 
 ```sh
+git clone https://github.com/Hariketsu/agy-statusline.git
+cd agy-statusline
 mkdir -p ~/.gemini/antigravity-cli
 cp statusline.sh ~/.gemini/antigravity-cli/statusline.sh
 chmod +x ~/.gemini/antigravity-cli/statusline.sh
@@ -59,16 +61,24 @@ If `~` does not expand in your build, pass the absolute path instead. To restore
 | Effort | `󰧑 med` | `.model.effort`, hidden when absent |
 | Mode | `auto` | `.cycle_mode` (yellow) |
 | Directory | `my-project` | Basename of `.workspace.current_dir` (fallback `.cwd`) |
-| Git | ` main ↑1 +12 −3` | Branch or detached SHA, upstream `↑ahead ↓behind`, real working-tree diff |
-| Context | `󰡳 9%/1M` | 4-step gauge icon; turns yellow/red by remaining token budget |
+| Git | ` main ↑1 +12 −3` | Branch or detached SHA, upstream `↑ahead ↓behind`, net diff lines against `HEAD` for tracked/staged files (untracked files excluded) |
+| Context | `󰡳 9%/1M` | Uses `.context_window.used_percentage` (falls back to `current_usage`); 4-step gauge icon, turns yellow/red by remaining token budget |
 | Quota | `󰅐 36% 3h33m  󰃭 10% 6d22h` | Auto-selects `gemini-*` or `3p-*` buckets; used percentage + reset countdown (`≥70%` yellow, `≥90%` red) |
 
-Segments with missing data are omitted silently.
+Segments with missing data are omitted silently. On narrower terminals (`terminal_width < 100` / `< 75`), secondary details (diff lines, reset countdown, then effort/mode/directory) are progressively hidden.
+
+## Data sources & limitations
+
+- **Compatibility:** Built and tested against Antigravity CLI `1.5.14` status JSON. Other versions may add or rename fields.
+- **Context window size:** Displays `context_window_size` as reported by `agy` (e.g. `1M`), which reflects the reported model window and does **not** guarantee the effective conversation length or auto-compaction threshold.
+- **Quota:** Reflects the latest client-side quota snapshot reported by `agy`, not an authoritative billing ledger. Unknown models hide quota instead of guessing a bucket.
+- **Git diff:** Counts net insertions/deletions relative to `HEAD` across tracked and staged files; untracked files are intentionally excluded to keep refreshes fast.
 
 ## Tests
 
 ```sh
-bash -n statusline.sh
+bash -n statusline.sh tests/run.sh
+shellcheck statusline.sh tests/run.sh
 bash tests/run.sh
 ```
 

@@ -67,21 +67,21 @@ fmt_tokens() {
 
 # Parse git --shortstat text → "INS DEL" (missing side counts as 0)
 parse_shortstat() {
-  local stat ins=0 del=0 n
+  local stat ins=0 del=0
   stat=$(strip_cr "${1:-}")
-  n=$(printf '%s' "$stat" | sed -n 's/.* \([0-9][0-9]*\) insertion.*/\1/p' 2>/dev/null || true)
-  n=$(strip_cr "$n")
-  is_uint "$n" && ins="$n"
-  n=$(printf '%s' "$stat" | sed -n 's/.* \([0-9][0-9]*\) deletion.*/\1/p' 2>/dev/null || true)
-  n=$(strip_cr "$n")
-  is_uint "$n" && del="$n"
+  if [[ "$stat" =~ ([0-9]+)[[:space:]]+insertion ]]; then
+    ins="${BASH_REMATCH[1]}"
+  fi
+  if [[ "$stat" =~ ([0-9]+)[[:space:]]+deletion ]]; then
+    del="${BASH_REMATCH[1]}"
+  fi
   printf '%s %s' "$ins" "$del"
 }
 
 normalize_path() {
   local p
   p=$(strip_cr "${1:-}")
-  p=$(printf '%s' "$p" | tr '\134' '/')
+  p="${p//\\//}"
   case "$p" in
     [A-Za-z]:/) ;;
     */) p="${p%/}" ;;
@@ -115,6 +115,7 @@ extract() {
   { printf '%s\n' "$JSON" | jq -r '
     def q_live(w):
       (w | type) == "object"
+      and (w.disabled != true)
       and (w.remaining_fraction | type) == "number"
       and ((w.reset_in_seconds | type) != "number" or w.reset_in_seconds > 0);
     def q_used_pct(w):
@@ -127,15 +128,20 @@ extract() {
         (w.reset_in_seconds | floor | tostring)
       else "null"
       end;
-    def is_gemini:
-      ((.model.id // .model.display_name // "") | ascii_downcase | contains("gemini"));
+    def model_text:
+      (((.model.id // "") + " " + (.model.display_name // "")) | ascii_downcase);
+    def quota_prefix:
+      if (model_text | contains("gemini")) then "gemini"
+      elif (model_text | test("claude|sonnet|opus|haiku|gpt|openai|o[134]-|oss")) then "3p"
+      else ""
+      end;
     def strip_effort(s):
       s | sub(" \\((minimal|low|medium|high|xhigh|max)\\)$"; ""; "i");
 
     (.cycle_mode // ""),
     (strip_effort(.model.display_name // "")),
     (.model.id // ""),
-    (.model.effort // .effort.level // ""),
+    ((.model.effort // .effort.level // "") | ascii_downcase),
     (.workspace.current_dir // .cwd // ""),
     ((.context_window.context_window_size // "null") | tostring),
     ((.context_window.current_usage.input_tokens // "null") | tostring),
@@ -143,15 +149,21 @@ extract() {
     ((.context_window.current_usage.cache_read_input_tokens // "null") | tostring),
     (
       if (.context_window.used_percentage | type) == "number"
-      then (.context_window.used_percentage + 0.5 | floor | tostring)
+      then (.context_window.used_percentage + 0.5 | floor | if . < 0 then 0 elif . > 100 then 100 else . end | tostring)
       else "null"
       end
     ),
-    q_used_pct(if is_gemini then .quota["gemini-5h"] else .quota["3p-5h"] end),
-    q_left(if is_gemini then .quota["gemini-5h"] else .quota["3p-5h"] end),
-    q_used_pct(if is_gemini then .quota["gemini-weekly"] else .quota["3p-weekly"] end),
-    q_left(if is_gemini then .quota["gemini-weekly"] else .quota["3p-weekly"] end)
-  ' 2>/dev/null | tr -d '\r'; } || printf '%s\n' '' '' '' '' '' 'null' 'null' 'null' 'null' 'null' 'null' 'null' 'null' 'null'
+    q_used_pct(if quota_prefix != "" then .quota[quota_prefix + "-5h"] else null end),
+    q_left(if quota_prefix != "" then .quota[quota_prefix + "-5h"] else null end),
+    q_used_pct(if quota_prefix != "" then .quota[quota_prefix + "-weekly"] else null end),
+    q_left(if quota_prefix != "" then .quota[quota_prefix + "-weekly"] else null end),
+    (
+      if (.terminal_width | type) == "number"
+      then (.terminal_width | floor | tostring)
+      else "null"
+      end
+    )
+  ' 2>/dev/null | tr -d '\r'; } || printf '%s\n' '' '' '' '' '' 'null' 'null' 'null' 'null' 'null' 'null' 'null' 'null' 'null' 'null'
 }
 
 {
@@ -169,6 +181,7 @@ extract() {
   read -r q5_left
   read -r q7_pct
   read -r q7_left
+  read -r term_width
 } < <(extract)
 
 cycle_mode=$(strip_cr "${cycle_mode:-}")
@@ -185,6 +198,17 @@ q5_pct=$(strip_cr "${q5_pct:-}")
 q5_left=$(strip_cr "${q5_left:-}")
 q7_pct=$(strip_cr "${q7_pct:-}")
 q7_left=$(strip_cr "${q7_left:-}")
+term_width=$(strip_cr "${term_width:-}")
+
+# Layout tier based on terminal_width: full (>=100 or unset), medium (75..99), narrow (<75)
+layout_tier="full"
+if is_uint "$term_width" && [ "$term_width" -gt 0 ]; then
+  if [ "$term_width" -lt 75 ]; then
+    layout_tier="narrow"
+  elif [ "$term_width" -lt 100 ]; then
+    layout_tier="medium"
+  fi
+fi
 
 # ============================================================================
 # Icons (Nerd Font PUA via octal UTF-8 for Bash 3.2 compatibility)
@@ -225,8 +249,7 @@ fi
 # 3. Effort level
 # ============================================================================
 seg_effort=""
-effort_lc=$(printf '%s' "$effort_level" | tr '[:upper:]' '[:lower:]')
-case "$effort_lc" in
+case "$effort_level" in
   minimal) seg_effort=$(dim "${EFFORT_ICON} min") ;;
   low)     seg_effort=$(dim "${EFFORT_ICON} low") ;;
   medium)  seg_effort=$(dim "${EFFORT_ICON} med") ;;
@@ -248,7 +271,7 @@ dir_base=$(path_basename "$current_dir")
 seg_git_lines=""
 if [ -n "$current_dir" ]; then
   if git_status=$(GIT_OPTIONAL_LOCKS=0 git -C "$current_dir" status --porcelain=v2 --branch --untracked-files=no 2>/dev/null); then
-    branch="" oid="" ahead=0 behind=0
+    branch="" oid="" ahead=0 behind=0 dirty=0
     while IFS= read -r line; do
       line="${line%$'\r'}"
       case "$line" in
@@ -264,6 +287,8 @@ EOF
           is_uint "${ab_a:-}" && ahead="$ab_a"
           is_uint "${ab_b:-}" && behind="$ab_b"
           ;;
+        '#'*|'') ;;
+        *) dirty=1 ;;
       esac
     done <<EOF
 $git_status
@@ -276,27 +301,29 @@ EOF
       seg_git="$(purple "${GIT_ICON} ${oid:0:7}")"
     fi
 
-    if [ -n "$seg_git" ]; then
+    if [ -n "$seg_git" ] && [ "$layout_tier" != "narrow" ]; then
       [ "$ahead" -gt 0 ]  && seg_git+=" $(dim "↑${ahead}")"
       [ "$behind" -gt 0 ] && seg_git+=" $(dim "↓${behind}")"
     fi
 
-    if [ "$oid" = "(initial)" ]; then
-      diff_base=$(git -C "$current_dir" hash-object -t tree /dev/null 2>/dev/null || true)
-      diff_base=$(strip_cr "$diff_base")
-    else
-      diff_base=HEAD
-    fi
-
     lines_added=0
     lines_removed=0
-    if [ -n "$diff_base" ]; then
-      diff_stat=$(GIT_OPTIONAL_LOCKS=0 git -C "$current_dir" diff "$diff_base" --shortstat 2>/dev/null || true)
-      read -r lines_added lines_removed <<EOF
+    if [ "$dirty" -eq 1 ] && [ "$layout_tier" = "full" ]; then
+      if [ "$oid" = "(initial)" ]; then
+        diff_base=$(git -C "$current_dir" hash-object -t tree /dev/null 2>/dev/null || true)
+        diff_base=$(strip_cr "$diff_base")
+      else
+        diff_base=HEAD
+      fi
+
+      if [ -n "$diff_base" ]; then
+        diff_stat=$(GIT_OPTIONAL_LOCKS=0 git -C "$current_dir" diff --no-ext-diff "$diff_base" --shortstat 2>/dev/null || true)
+        read -r lines_added lines_removed <<EOF
 $(parse_shortstat "$diff_stat")
 EOF
-      is_uint "${lines_added:-}" || lines_added=0
-      is_uint "${lines_removed:-}" || lines_removed=0
+        is_uint "${lines_added:-}" || lines_added=0
+        is_uint "${lines_removed:-}" || lines_removed=0
+      fi
     fi
 
     seg_lines=""
@@ -325,22 +352,19 @@ if is_uint "$ctx_size" && [ "$ctx_size" -gt 0 ]; then
   context_limit="$ctx_size"
 fi
 
-used=""
-if is_uint "$input_tokens"; then
-  cc=0 cr=0
-  is_uint "$cache_create" && cc="$cache_create"
-  is_uint "$cache_read" && cr="$cache_read"
-  used=$(( input_tokens + cc + cr ))
-fi
-
 pct_int=""
-if [ -n "$used" ] && [ -n "$context_limit" ] && [ "$context_limit" -gt 0 ]; then
-  pct_int=$(( (used * 100 + context_limit / 2) / context_limit ))
-elif is_uint "$ctx_pct_raw"; then
+used=""
+if is_uint "$ctx_pct_raw"; then
   pct_int="$ctx_pct_raw"
   if [ -n "$context_limit" ] && [ "$context_limit" -gt 0 ]; then
     used=$(( (context_limit * pct_int + 50) / 100 ))
   fi
+elif is_uint "$input_tokens" && [ -n "$context_limit" ] && [ "$context_limit" -gt 0 ]; then
+  cc=0 cr=0
+  is_uint "$cache_create" && cc="$cache_create"
+  is_uint "$cache_read" && cr="$cache_read"
+  used=$(( input_tokens + cc + cr ))
+  pct_int=$(( (used * 100 + context_limit / 2) / context_limit ))
 fi
 
 ctx_icon_for_pct() {
@@ -408,7 +432,9 @@ quota_window() {
   else
     label=$(dim "$label")
   fi
-  is_uint "$left" && label+=" $(dim "$(fmt_left "$left")")"
+  if [ "$layout_tier" = "full" ] && is_uint "$left"; then
+    label+=" $(dim "$(fmt_left "$left")")"
+  fi
   printf '%s' "$label"
 }
 
@@ -434,9 +460,11 @@ append_seg() {
 }
 
 append_seg "$seg_model"
-append_seg "$seg_effort"
-append_seg "$seg_mode"
-append_seg "$seg_dir"
+if [ "$layout_tier" != "narrow" ]; then
+  append_seg "$seg_effort"
+  append_seg "$seg_mode"
+  append_seg "$seg_dir"
+fi
 append_seg "$seg_git_lines"
 append_seg "$seg_ctx"
 append_seg "$seg_quota"

@@ -193,9 +193,100 @@ out=$(render '{"model":{"display_name":"Gemini 4"},"quota":{"gemini-5h":{"remain
 expect_has "under 1m shows 1m" "$out" "$CLK 50% 1m"
 expect_not "expired weekly hidden" "$out" "$CAL"
 
-# --- 12. Empty stdin ---
+# --- 12. Context: used_percentage takes precedence over current_usage; fallback works ---
+out=$(render '{
+  "context_window": {
+    "context_window_size": 1048576,
+    "used_percentage": 14.24,
+    "current_usage": {"input_tokens": 63382, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 20857}
+  }
+}')
+expect_has "used_percentage preferred over current_usage" "$out" "$GAUGE_EMPTY 14%/1M"
+
+out=$(render '{
+  "context_window": {
+    "context_window_size": 1048576,
+    "current_usage": {"input_tokens": 63382, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 20857}
+  }
+}')
+expect_has "current_usage fallback when used_percentage absent" "$out" "$GAUGE_EMPTY 8%/1M"
+
+# --- 13. Quota edge cases: unknown/Orchestrator, empty model.id, disabled ---
+out=$(render '{
+  "model": {"id": "Orchestrator", "display_name": "Orchestrator"},
+  "quota": {
+    "gemini-5h": {"remaining_fraction": 0.5, "reset_in_seconds": 3600},
+    "3p-5h": {"remaining_fraction": 0.2, "reset_in_seconds": 3600}
+  }
+}')
+expect_not "unknown model hides quota" "$out" "$CLK"
+
+out=$(render '{
+  "model": {"id": "", "display_name": "Gemini 4 Neon"},
+  "quota": {
+    "gemini-5h": {"remaining_fraction": 0.6, "reset_in_seconds": 3600},
+    "3p-5h": {"remaining_fraction": 0.1, "reset_in_seconds": 3600}
+  }
+}')
+expect_has "empty model.id falls back to display_name for gemini bucket" "$out" "$CLK 40%"
+
+out=$(render '{
+  "model": {"display_name": "Gemini 4 Neon"},
+  "quota": {
+    "gemini-5h": {"remaining_fraction": 0.5, "reset_in_seconds": 3600, "disabled": true}
+  }
+}')
+expect_not "disabled quota bucket hidden" "$out" "$CLK"
+
+# --- 14. Paths with spaces, Unicode, and Windows backslashes ---
+mkdir -p "$TMP/my project 日本語"
+out=$(render '{"workspace":{"current_dir":"'"$TMP/my project 日本語"'"}}')
+expect_has "path with spaces and unicode" "$out" "my project 日本語"
+
+out=$(render '{"workspace":{"current_dir":"C:\\Users\\demo\\my-app"}}')
+expect_has "windows backslash path basename" "$out" "my-app"
+
+# --- 15. Terminal width tiered layouts ---
+R=$(new_repo width-demo)
+echo a > "$R/f"; git -C "$R" add f; git -C "$R" commit -qm init
+echo b >> "$R/f"
+width_base() {
+  printf '%s' '{
+    "model": {"id": "Gemini 4 Neon", "display_name": "Gemini 4 Neon (Medium)", "effort": "medium"},
+    "cycle_mode": "auto",
+    "workspace": {"current_dir": "'"$R"'"},
+    "context_window": {"context_window_size": 1048576, "used_percentage": 14.2},
+    "quota": {
+      "gemini-5h": {"remaining_fraction": 0.65, "reset_in_seconds": 13165},
+      "gemini-weekly": {"remaining_fraction": 0.90, "reset_in_seconds": 599965}
+    },
+    "terminal_width": '"$1"'
+  }'
+}
+
+out=$(render "$(width_base 85)")
+expect_has "medium width keeps model and dir" "$out" "Gemini 4 Neon · $EFF med · auto · width-demo"
+expect_has "medium width keeps branch and quota pct" "$out" "$CLK 35%"
+expect_not "medium width hides diff lines" "$out" "+1"
+expect_not "medium width hides quota countdown" "$out" "3h39m"
+
+out=$(render "$(width_base 65)")
+expect_has "narrow width keeps model, branch, ctx, quota" "$out" "Gemini 4 Neon · $GIT main · $GAUGE_EMPTY 14%/1M · $CLK 35%"
+expect_not "narrow width hides effort" "$out" "$EFF"
+expect_not "narrow width hides mode" "$out" "auto"
+expect_not "narrow width hides dir" "$out" "width-demo"
+expect_not "narrow width hides countdown" "$out" "3h39m"
+
+# --- 16. Empty & invalid stdin ---
 out=$(render '')
 expect_has "empty input" "$out" "no data"
+
+out=$(render '{not valid json')
+if [ -z "$out" ]; then
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1)); printf 'FAIL invalid json\n  want empty, got: %s\n' "$out"
+fi
 
 printf '%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
