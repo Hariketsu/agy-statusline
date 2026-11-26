@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Smoke tests for statusline.sh — run: bash tests/run.sh
 set -uo pipefail
+unset AGY_STATUSLINE_NOW AGY_CLI_AUTO_COMPACT_OVERRIDE
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SL="$ROOT/statusline.sh"
@@ -188,10 +189,80 @@ raw=$(render_raw "$q_3p")
 expect_has "quota >=70% yellow" "$raw" $'\033[38;2;215;153;33m'"$CLK 75%"
 expect_has "quota >=90% red" "$raw" $'\033[38;2;204;36;29m'"$CAL 92%"
 
-# under 1 minute shows 1m; expired (<=0) hidden
+# A positive countdown under one minute shows 1m. A zero countdown is omitted.
 out=$(render '{"model":{"display_name":"Gemini 4"},"quota":{"gemini-5h":{"remaining_fraction":0.5,"reset_in_seconds":20},"gemini-weekly":{"remaining_fraction":0.5,"reset_in_seconds":0}}}')
 expect_has "under 1m shows 1m" "$out" "$CLK 50% 1m"
-expect_not "expired weekly hidden" "$out" "$CAL"
+expect_has "zero countdown keeps weekly percent" "$out" "$CAL 50%"
+expect_not "zero countdown omitted" "$out" "$CAL 50% "
+
+out=$(render '{
+  "version": "1.5.18",
+  "model": {"display_name": "Claude Sonnet 4.6"},
+  "quota": {
+    "3p-5h": {"remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z", "reset_in_seconds": 0},
+    "3p-weekly": {"remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z", "reset_in_seconds": 0}
+  }
+}')
+expect_has "untouched 3p buckets show both percentages" "$out" "$CLK 0%  $CAL 0%"
+expect_not "untouched weekly bucket omits countdown" "$out" "$CAL 0% "
+
+out=$(render '{
+  "model": {"display_name": "Gemini 4"},
+  "quota": {
+    "gemini-5h": {"remaining_fraction": 0.8, "reset_time": "1970-01-01T00:00:00.000+00:00", "reset_in_seconds": 0},
+    "gemini-weekly": {"remaining_fraction": 0.6, "reset_time": "0001-01-01T00:00:00Z", "reset_in_seconds": 0}
+  }
+}')
+expect_has "consumed sentinel buckets keep both percentages" "$out" "$CLK 20%  $CAL 40%"
+expect_not "Go zero time omits weekly countdown" "$out" "$CAL 40% "
+
+# 2026-11-26 16:00 UTC
+reset_now=1795708800
+out=$(AGY_STATUSLINE_NOW=$reset_now render '{
+  "model": {"display_name": "Gemini 4"},
+  "quota": {
+    "gemini-5h": {"remaining_fraction": 1, "reset_time": "2026-11-26T17:00:00Z", "reset_in_seconds": 7200},
+    "gemini-weekly": {"remaining_fraction": 1, "reset_in_seconds": 90000}
+  }
+}')
+expect_has "unstarted windows omit floating countdowns" "$out" "$CLK 0%  $CAL 0%"
+expect_not "unstarted relative countdown omitted" "$out" "$CAL 0% "
+
+for reset in 2026-11-26T17:00:00.125Z 2026-11-26T17:00:00+00:00 \
+    2026-11-27T01:00:00.125+08:00 2026-11-26T12:00:00-05:00 2026-11-26T17:00:00z; do
+  out=$(AGY_STATUSLINE_NOW=$reset_now render '{
+    "model": {"display_name": "Gemini 4"},
+    "quota": {"gemini-5h": {"remaining_fraction": 0.5, "reset_time": "'"$reset"'", "reset_in_seconds": 7200}}
+  }')
+  expect_has "absolute reset $reset overrides relative countdown" "$out" "$CLK 50% 1h0m"
+done
+
+out=$(AGY_STATUSLINE_NOW=$reset_now render '{
+  "model": {"display_name": "Gemini 4"},
+  "quota": {
+    "gemini-5h": {"remaining_fraction": 0.5, "reset_time": "2026-11-26T16:00:00Z", "reset_in_seconds": 7200},
+    "gemini-weekly": {"remaining_fraction": 0.75, "reset_time": "2026-11-27T16:00:00Z", "reset_in_seconds": 0}
+  }
+}')
+expect_not "expired bucket hidden at exact reset time" "$out" "$CLK"
+expect_has "live sibling uses absolute reset despite zero relative countdown" "$out" "$CAL 25% 1d0h"
+
+out=$(AGY_STATUSLINE_NOW=1.5 render '{
+  "model": {"display_name": "Gemini 4"},
+  "quota": {
+    "gemini-5h": {"remaining_fraction": 0.5, "reset_time": "1970-01-01T00:00:02Z", "reset_in_seconds": 7200},
+    "gemini-weekly": {"remaining_fraction": 0.75, "reset_time": "2026-02-31T00:00:00Z", "reset_in_seconds": 90000}
+  }
+}')
+expect_not "invalid clock override uses current time" "$out" "$CLK"
+expect_has "invalid absolute reset falls back to relative countdown" "$out" "$CAL 25% 1d1h"
+
+out=$(render '{
+  "model": {"display_name": "Gemini 4"},
+  "quota": {"gemini-5h": {"remaining_fraction": 1e999}, "gemini-weekly": {"remaining_fraction": "0.5"}}
+}')
+expect_not "infinite remaining fraction hides bucket" "$out" "$CLK"
+expect_not "string remaining fraction hides bucket" "$out" "$CAL"
 
 # --- 12. Context: used_percentage takes precedence over current_usage; fallback works ---
 out=$(render '{
@@ -210,6 +281,75 @@ out=$(render '{
   }
 }')
 expect_has "current_usage fallback when used_percentage absent" "$out" "$GAUGE_EMPTY 8%/1M"
+
+out=$(render '{
+  "model": {"display_name": "Gemini 4 Neon"},
+  "context_window": {
+    "context_window_size": 0,
+    "used_percentage": 0,
+    "remaining_percentage": 0,
+    "total_input_tokens": 125840,
+    "current_usage": {"input_tokens": 2801, "cache_read_input_tokens": 131336}
+  }
+}')
+expect_has "startup still renders the model" "$out" "Gemini 4 Neon"
+expect_not "startup omits uninitialized context" "$out" "$GAUGE_EMPTY"
+
+out=$(render '{"context_window":{"context_window_size":0,"used_percentage":0}}')
+expect_has "zero percentage without startup indicators remains visible" "$out" "$GAUGE_EMPTY 0%"
+
+out=$(render '{
+  "context_window": {
+    "context_window_size": 1000000,
+    "total_input_tokens": 120000,
+    "current_usage": {"input_tokens": 2000, "cache_creation_input_tokens": 3000, "cache_read_input_tokens": 45000}
+  }
+}')
+expect_has "total input takes precedence over current usage" "$out" "$GAUGE_EMPTY 12%/1M"
+
+out=$(render '{
+  "context_window": {
+    "context_window_size": 1000000,
+    "total_input_tokens": 0,
+    "current_usage": {"input_tokens": 2000, "cache_creation_input_tokens": 3000, "cache_read_input_tokens": 45000}
+  }
+}')
+expect_has "current usage counts each input category once" "$out" "$GAUGE_EMPTY 5%/1M"
+
+ctx_override_json='{"context_window":{"context_window_size":1000000,"used_percentage":10,"total_input_tokens":240000}}'
+out=$(AGY_CLI_AUTO_COMPACT_OVERRIDE=320K render "$ctx_override_json")
+expect_has "320K override uses total input with effective limit" "$out" "$GAUGE_MID 75%/320k"
+for override in 0.5M 50% 500000; do
+  out=$(AGY_CLI_AUTO_COMPACT_OVERRIDE=$override render "$ctx_override_json")
+  expect_has "$override override uses effective limit" "$out" "$GAUGE_LOW 48%/500k"
+done
+for override in invalid 101% 0 1.2M; do
+  out=$(AGY_CLI_AUTO_COMPACT_OVERRIDE=$override render "$ctx_override_json")
+  expect_has "$override leaves nominal limit and reported usage" "$out" "$GAUGE_EMPTY 10%/1M"
+done
+
+raw=$(AGY_CLI_AUTO_COMPACT_OVERRIDE=300K render_raw '{
+  "context_window": {"context_window_size": 1000000, "used_percentage": 10, "total_input_tokens": 465000, "max_context_tokens": 500000}
+}')
+expect_has "max_context_tokens overrides env and drives danger thresholds" "$raw" $'\033[38;2;204;36;29m'"$GAUGE_FULL 93%/500k"
+
+out=$(render '{"context_window":{"context_window_size":1000000,"used_percentage":12.34,"auto_compact_limit":300000}}')
+expect_has "auto_compact_limit falls back to unrounded nominal percentage" "$out" "$GAUGE_LOW 41%/300k"
+
+out=$(render '{"context_window":{"context_window_size":1000000,"used_percentage":-5,"auto_compact_limit":300000}}')
+expect_has "negative reported usage clamps to zero with effective limit" "$out" "$GAUGE_EMPTY 0%/300k"
+
+out=$(render '{"context_window":{"context_window_size":1000000,"used_percentage":10,"total_input_tokens":240000,"max_context_tokens":1200000}}')
+expect_has "payload limit capped at nominal" "$out" "$GAUGE_EMPTY 10%/1M"
+
+out=$(AGY_CLI_AUTO_COMPACT_OVERRIDE=50K render '{
+  "context_window": {
+    "context_window_size": 1000000,
+    "used_percentage": 2,
+    "current_usage": {"input_tokens": 1000, "cache_creation_input_tokens": 3000, "cache_read_input_tokens": 49000}
+  }
+}')
+expect_has "effective limit uses current input sum and clamps overage" "$out" "$GAUGE_FULL 100%/50k"
 
 # --- 13. Quota edge cases: unknown/Orchestrator, empty model.id, disabled ---
 out=$(render '{
@@ -237,6 +377,26 @@ out=$(render '{
   }
 }')
 expect_not "disabled quota bucket hidden" "$out" "$CLK"
+
+gemini_quota='"gemini-5h":{"remaining_fraction":0.8},"gemini-weekly":{"remaining_fraction":0.7}'
+argon_quota='"gemini-argon-wtu-weekly":{"remaining_fraction":0.4}'
+
+out=$(render '{"model":{"display_name":"Gemini 4 Argon"},"quota":{'"$gemini_quota,$argon_quota"'}}')
+expect_not "separate Argon quota has no 5h bucket" "$out" "$CLK"
+expect_has "separate Argon weekly bucket shown" "$out" "$CAL 60%"
+expect_not "separate Argon quota ignores shared weekly bucket" "$out" "$CAL 30%"
+
+out=$(render '{"model":{"display_name":"Gemini 4 Argon"},"quota":{'"$gemini_quota"'}}')
+expect_has "Argon without separate bucket uses shared pool" "$out" "$CLK 20%  $CAL 30%"
+
+for planner in Argon Neon Carbon; do
+  out=$(render '{"model":{"display_name":"Orchestrator ('"$planner"')"},"quota":{'"$gemini_quota,$argon_quota"'}}')
+  expect_has "Orchestrator ($planner) uses shared pool" "$out" "$CLK 20%  $CAL 30%"
+  expect_not "Orchestrator ($planner) ignores Argon weekly bucket" "$out" "$CAL 60%"
+done
+
+out=$(render '{"model":{"display_name":"Orchestrator"},"quota":{'"$gemini_quota,$argon_quota"'}}')
+expect_not "bare Orchestrator hides weekly quota" "$out" "$CAL"
 
 # --- 14. Paths with spaces, Unicode, and Windows backslashes ---
 mkdir -p "$TMP/my project 日本語"

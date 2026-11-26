@@ -112,58 +112,138 @@ fi
 
 # --- Extract fields in a single jq pass ---
 extract() {
-  { printf '%s\n' "$JSON" | jq -r '
-    def q_live(w):
+  { printf '%s\n' "$JSON" | jq -r --arg now_override "${AGY_STATUSLINE_NOW:-}" \
+    --arg compact_override "${AGY_CLI_AUTO_COMPACT_OVERRIDE:-}" '
+    def finite_number:
+      type == "number" and (isnan | not) and (isinfinite | not);
+    def uint:
+      (if type == "string" and test("^[0-9]+\\z") then tonumber else . end)
+      | if finite_number and . >= 0 and . == floor then floor else null end;
+    def percent:
+      round | if . < 0 then 0 elif . > 100 then 100 else . end;
+
+    def is_sentinel_reset(s):
+      (s | type) == "string"
+      and (s | test("^(1970|0001)-01-01T00:00:00(\\.0+)?([Zz]|[+-]00:00)\\z"));
+    def parse_rfc3339(s):
+      if (s | type) != "string" or is_sentinel_reset(s) then null
+      else
+        (try (
+          s | capture("^(?<stamp>[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?([Zz]|(?<sign>[+-])(?<hours>[01][0-9]|2[0-3]):(?<minutes>[0-5][0-9]))\\z")
+          | ((.stamp | ascii_upcase) + "Z") as $utc
+          | ($utc | fromdateiso8601) as $epoch
+          # Some platforms normalize impossible calendar dates.
+          | if ($epoch | todateiso8601) != $utc then null
+            elif .sign == null then $epoch
+            else $epoch - (if .sign == "-" then -1 else 1 end)
+                          * ((.hours | tonumber) * 3600 + (.minutes | tonumber) * 60)
+            end
+          | if type == "number" and . > 0 then . else null end
+        ) catch null) // null
+      end;
+    def q_expired(w; now_ts):
+      parse_rfc3339(w.reset_time) | . != null and . <= now_ts;
+    def q_live(w; now_ts):
       (w | type) == "object"
       and (w.disabled != true)
-      and (w.remaining_fraction | type) == "number"
-      and ((w.reset_in_seconds | type) != "number" or w.reset_in_seconds > 0);
-    def q_used_pct(w):
-      if q_live(w) then
-        (((1 - w.remaining_fraction) * 100 + 0.5) | floor | if . < 0 then 0 elif . > 100 then 100 else . end | tostring)
-      else "null"
+      and (w.remaining_fraction | finite_number)
+      and (q_expired(w; now_ts) | not);
+    def q_used_pct(w; now_ts):
+      if q_live(w; now_ts) then ((1 - w.remaining_fraction) * 100 | percent)
+      else null
       end;
-    def q_left(w):
-      if q_live(w) and (w.reset_in_seconds | type) == "number" then
-        (w.reset_in_seconds | floor | tostring)
-      else "null"
+    def q_left(w; now_ts):
+      if (q_live(w; now_ts) | not) or w.remaining_fraction >= 1 then null
+      else
+        parse_rfc3339(w.reset_time) as $reset
+        | if $reset != null then ($reset - now_ts | floor | if . > 0 then . else null end)
+          elif (w.reset_in_seconds | finite_number) and w.reset_in_seconds > 0 then
+            (w.reset_in_seconds | floor)
+          else null
+          end
       end;
     def model_text:
       (((.model.id // "") + " " + (.model.display_name // "")) | ascii_downcase);
-    def quota_prefix:
-      if (model_text | contains("gemini")) then "gemini"
-      elif (model_text | test("claude|sonnet|opus|haiku|gpt|openai|o[134]-|oss")) then "3p"
-      else ""
-      end;
+    def quota_windows:
+      model_text as $model
+      | if (.quota | type) != "object" then [null, null]
+        elif ($model | test("orchestrator\\s*\\(")) then
+          [.quota["gemini-5h"], .quota["gemini-weekly"]]
+        elif ($model | test("claude|sonnet|opus|haiku|gpt|openai|o[134]-|oss")) then
+          [.quota["3p-5h"], .quota["3p-weekly"]]
+        elif ($model | contains("argon") and (contains("orchestrator") | not)) then
+          if (.quota["gemini-argon-wtu-weekly"] | type) == "object" then
+            [null, .quota["gemini-argon-wtu-weekly"]]
+          else [.quota["gemini-5h"], .quota["gemini-weekly"]]
+          end
+        elif ($model | contains("gemini")) then
+          [.quota["gemini-5h"], .quota["gemini-weekly"]]
+        else [null, null]
+        end;
+
+    def compact_override(nominal):
+      $compact_override
+      | if test("^[0-9]+\\z") then tonumber
+        elif test("^[0-9]+(\\.[0-9]+)?[kKmM]\\z") then
+          (.[0:-1] | tonumber) * (if test("[kK]$") then 1000 else 1000000 end)
+        elif nominal > 0 and test("^[0-9]+%\\z") then
+          (.[0:-1] | tonumber) as $pct
+          | if $pct >= 1 and $pct <= 100 then nominal * $pct / 100 else null end
+        else null
+        end
+      | if finite_number and . >= 1 then round else null end;
+
+    def context_fields:
+      (.context_window_size | uint // 0) as $nominal
+      | (.used_percentage | if finite_number then . else null end) as $reported_pct
+      | (.total_input_tokens | uint // 0) as $total
+      | ([.current_usage.input_tokens, .current_usage.cache_creation_input_tokens,
+          .current_usage.cache_read_input_tokens] | map(uint | select(. != null)) | add) as $current
+      | if $nominal == 0 and $reported_pct == 0
+           and ($total > 0 or $current > 0 or .remaining_percentage == 0)
+        then null, null, null
+        else
+          (([.max_context_tokens, .auto_compact_limit] | map(uint | select(. != null and . > 0)) | first)
+            // compact_override($nominal) // $nominal) as $limit
+          | (if $nominal > 0 then [$nominal, $limit] | min else $limit end) as $effective
+          | (if $total > 0 then $total else $current end) as $count
+          | (if $effective == $nominal and $reported_pct != null then
+               ($reported_pct | percent) as $pct | [$pct, ($effective * $pct / 100 | round)]
+             elif $effective > 0 then
+               (if $count > 0 then $count
+                elif $nominal > 0 and $reported_pct != null then
+                  [0, ($nominal * ($reported_pct / 100) | round)] | max
+                else $count
+                end) as $used
+               | if $used != null then [($used * 100 / $effective | percent), $used]
+                 else [null, null]
+                 end
+             else [null, null]
+             end) as [$pct, $used]
+          | (if $effective > 0 then $effective else null end), $pct, $used
+        end;
     def strip_effort(s):
       s | sub(" \\((minimal|low|medium|high|xhigh|max)\\)$"; ""; "i");
 
-    (.cycle_mode // ""),
+    (($now_override | uint | select(. > 0)) // now) as $now_ts
+    | quota_windows as [$q5, $q7]
+    | (.cycle_mode // ""),
     (strip_effort(.model.display_name // "")),
     (.model.id // ""),
     ((.model.effort // .effort.level // "") | ascii_downcase),
     (.workspace.current_dir // .cwd // ""),
-    ((.context_window.context_window_size // "null") | tostring),
-    ((.context_window.current_usage.input_tokens // "null") | tostring),
-    ((.context_window.current_usage.cache_creation_input_tokens // "null") | tostring),
-    ((.context_window.current_usage.cache_read_input_tokens // "null") | tostring),
-    (
-      if (.context_window.used_percentage | type) == "number"
-      then (.context_window.used_percentage + 0.5 | floor | if . < 0 then 0 elif . > 100 then 100 else . end | tostring)
-      else "null"
-      end
-    ),
-    q_used_pct(if quota_prefix != "" then .quota[quota_prefix + "-5h"] else null end),
-    q_left(if quota_prefix != "" then .quota[quota_prefix + "-5h"] else null end),
-    q_used_pct(if quota_prefix != "" then .quota[quota_prefix + "-weekly"] else null end),
-    q_left(if quota_prefix != "" then .quota[quota_prefix + "-weekly"] else null end),
+    (.context_window | context_fields),
+    q_used_pct($q5; $now_ts),
+    q_left($q5; $now_ts),
+    q_used_pct($q7; $now_ts),
+    q_left($q7; $now_ts),
     (
       if (.terminal_width | type) == "number"
       then (.terminal_width | floor | tostring)
       else "null"
       end
     )
-  ' 2>/dev/null | tr -d '\r'; } || printf '%s\n' '' '' '' '' '' 'null' 'null' 'null' 'null' 'null' 'null' 'null' 'null' 'null' 'null'
+  ' 2>/dev/null | tr -d '\r'; } || printf '%s\n' '' '' '' '' '' 'null' 'null' 'null' 'null' 'null' 'null' 'null' 'null'
 }
 
 {
@@ -172,11 +252,9 @@ extract() {
   read -r model_id
   read -r effort_level
   read -r current_dir
-  read -r ctx_size
-  read -r input_tokens
-  read -r cache_create
-  read -r cache_read
-  read -r ctx_pct_raw
+  read -r context_limit
+  read -r pct_int
+  read -r used
   read -r q5_pct
   read -r q5_left
   read -r q7_pct
@@ -189,11 +267,9 @@ model_name=$(strip_cr "${model_name:-}")
 model_id=$(strip_cr "${model_id:-}")
 effort_level=$(strip_cr "${effort_level:-}")
 current_dir=$(normalize_path "${current_dir:-}")
-ctx_size=$(strip_cr "${ctx_size:-}")
-input_tokens=$(strip_cr "${input_tokens:-}")
-cache_create=$(strip_cr "${cache_create:-}")
-cache_read=$(strip_cr "${cache_read:-}")
-ctx_pct_raw=$(strip_cr "${ctx_pct_raw:-}")
+context_limit=$(strip_cr "${context_limit:-}")
+pct_int=$(strip_cr "${pct_int:-}")
+used=$(strip_cr "${used:-}")
 q5_pct=$(strip_cr "${q5_pct:-}")
 q5_left=$(strip_cr "${q5_left:-}")
 q7_pct=$(strip_cr "${q7_pct:-}")
@@ -347,25 +423,6 @@ fi
 # 6. Context window usage
 # ============================================================================
 seg_ctx=""
-context_limit=""
-if is_uint "$ctx_size" && [ "$ctx_size" -gt 0 ]; then
-  context_limit="$ctx_size"
-fi
-
-pct_int=""
-used=""
-if is_uint "$ctx_pct_raw"; then
-  pct_int="$ctx_pct_raw"
-  if [ -n "$context_limit" ] && [ "$context_limit" -gt 0 ]; then
-    used=$(( (context_limit * pct_int + 50) / 100 ))
-  fi
-elif is_uint "$input_tokens" && [ -n "$context_limit" ] && [ "$context_limit" -gt 0 ]; then
-  cc=0 cr=0
-  is_uint "$cache_create" && cc="$cache_create"
-  is_uint "$cache_read" && cr="$cache_read"
-  used=$(( input_tokens + cc + cr ))
-  pct_int=$(( (used * 100 + context_limit / 2) / context_limit ))
-fi
 
 ctx_icon_for_pct() {
   local p="$1"
@@ -382,7 +439,7 @@ ctx_icon_for_pct() {
   fi
 }
 
-if [ -n "$used" ] && [ -n "$pct_int" ] && [ -n "$context_limit" ] && [ "$context_limit" -gt 0 ]; then
+if is_uint "$pct_int" && is_uint "$context_limit" && is_uint "$used"; then
   remaining=$(( context_limit - used ))
   [ "$remaining" -lt 0 ] && remaining=0
 
@@ -400,7 +457,7 @@ if [ -n "$used" ] && [ -n "$pct_int" ] && [ -n "$context_limit" ] && [ "$context
   else
     seg_ctx=$(dim "$ctx_label")
   fi
-elif [ -n "$pct_int" ]; then
+elif is_uint "$pct_int"; then
   ctx_icon=$(ctx_icon_for_pct "$pct_int")
   seg_ctx=$(dim "${ctx_icon} ${pct_int}%")
 fi
@@ -432,7 +489,7 @@ quota_window() {
   else
     label=$(dim "$label")
   fi
-  if [ "$layout_tier" = "full" ] && is_uint "$left"; then
+  if [ "$layout_tier" = "full" ] && is_uint "$left" && [ "$left" -gt 0 ]; then
     label+=" $(dim "$(fmt_left "$left")")"
   fi
   printf '%s' "$label"
