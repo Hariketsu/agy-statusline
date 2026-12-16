@@ -22,3 +22,89 @@ jobs:
 
       - name: Run smoke tests
         run: bash tests/run.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check checkout line endings
+        shell: pwsh
+        run: |
+          $sh = [IO.File]::ReadAllText('statusline.sh')
+          $cmd = [IO.File]::ReadAllText('statusline.cmd')
+          if ($sh.Contains("`r")) { throw 'Expected LF in statusline.sh' }
+          if (!$cmd.EndsWith("`r`n") -or $cmd.Replace("`r`n", '') -match '[\r\n]') {
+            throw 'Expected CRLF in statusline.cmd'
+          }
+
+      - name: Check syntax and run smoke tests in Git Bash
+        shell: bash
+        run: |
+          bash -n statusline.sh tests/run.sh
+          bash tests/run.sh
+
+      - name: Invoke the wrapper like Antigravity CLI
+        shell: pwsh
+        run: |
+          @'
+          package wrapper
+
+          import (
+              "bytes"
+              "os"
+              "os/exec"
+              "path/filepath"
+              "strings"
+              "testing"
+          )
+
+          func TestWrapper(t *testing.T) {
+              for _, name := range []string{"agy", "agy statusline test"} {
+                  t.Run(name, func(t *testing.T) {
+                      dir := filepath.Join(t.TempDir(), name)
+                      if err := os.Mkdir(dir, 0755); err != nil { t.Fatal(err) }
+                      cmdPath := filepath.Join(dir, "statusline.cmd")
+                      check := func(code int, want string) {
+                          t.Helper()
+                          cmd := exec.Command("cmd", "/c", cmdPath)
+                          cmd.Dir = dir
+                          cmd.Stdin = strings.NewReader(`{"model":{"display_name":"Gemini 4 Neon"}}`)
+                          var stderr bytes.Buffer
+                          cmd.Stderr = &stderr
+                          out, err := cmd.Output()
+                          if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != code {
+                              t.Fatalf("expected exit %d, got %v, stderr %q", code, err, stderr.Bytes())
+                          }
+                          if code == 0 {
+                              if !strings.Contains(string(out), want) { t.Fatalf("stdout %q, stderr %q", out, stderr.Bytes()) }
+                              return
+                          }
+                          if !strings.Contains(stderr.String(), want) { t.Fatalf("stderr %q", stderr.Bytes()) }
+                          for _, b := range stderr.Bytes() {
+                              if b > 127 { t.Fatalf("non-ASCII stderr %q", stderr.Bytes()) }
+                          }
+                      }
+                      for _, file := range []string{"statusline.cmd", "statusline.sh"} {
+                          data, err := os.ReadFile(file)
+                          if err != nil { t.Fatal(err) }
+                          if err := os.WriteFile(filepath.Join(dir, file), data, 0644); err != nil { t.Fatal(err) }
+                      }
+                      check(0, "Gemini 4 Neon")
+
+                      // A local bash.exe must never be selected, even via the override.
+                      local := filepath.Join(dir, "bash.exe")
+                      if err := os.WriteFile(local, nil, 0644); err != nil { t.Fatal(err) }
+                      t.Setenv("AGY_STATUSLINE_BASH", local)
+                      for _, key := range []string{"ProgramFiles", "ProgramFiles(x86)", "LocalAppData", "SCOOP", "USERPROFILE"} {
+                          t.Setenv(key, dir)
+                      }
+                      t.Setenv("PATH", filepath.Join(os.Getenv("SystemRoot"), "System32"))
+                      check(127, "Git Bash")
+                      if err := os.Remove(filepath.Join(dir, "statusline.sh")); err != nil { t.Fatal(err) }
+                      check(1, "statusline.sh")
+                  })
+              }
+          }
+          '@ | Set-Content -Encoding utf8NoBOM wrapper_test.go
+          go test -v wrapper_test.go

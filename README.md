@@ -29,15 +29,19 @@ winget install jqlang.jq
 
 ### 2. Install the script
 
+On Windows, install [Git for Windows](https://gitforwindows.org/) and run these commands in Git Bash. Keep both files in the same directory.
+
 ```sh
 git clone https://github.com/Hariketsu/agy-statusline.git
 cd agy-statusline
 mkdir -p ~/.gemini/antigravity-cli
 cp statusline.sh ~/.gemini/antigravity-cli/statusline.sh
 chmod +x ~/.gemini/antigravity-cli/statusline.sh
+# Windows only
+cp statusline.cmd ~/.gemini/antigravity-cli/
 ```
 
-Or symlink it from your cloned repo so updates apply automatically:
+On macOS and Linux, you can also symlink the script to pick up updates automatically:
 
 ```sh
 ln -sf "$(pwd)/statusline.sh" ~/.gemini/antigravity-cli/statusline.sh
@@ -45,13 +49,23 @@ ln -sf "$(pwd)/statusline.sh" ~/.gemini/antigravity-cli/statusline.sh
 
 ### 3. Enable in Antigravity CLI
 
-Run inside `agy`:
+On macOS and Linux, run this inside `agy`:
 
 ```text
 /statusline ~/.gemini/antigravity-cli/statusline.sh
 ```
 
-If `~` does not expand in your build, pass the absolute path instead. To restore the built-in status line, run `/statusline reset`.
+If `~` does not expand, use the absolute path.
+
+On Windows, use the absolute path to the wrapper, replacing `Alex` with your username.
+
+```text
+/statusline C:\Users\Alex\.gemini\antigravity-cli\statusline.cmd
+```
+
+**Do not put double quotes in `statusLine.command`.** Antigravity CLI through 1.5.31 escapes `"` as `\"` when invoking `cmd /c`, which breaks quoted commands. If the path contains spaces or special characters, run `for %i in ("%USERPROFILE%\.gemini\antigravity-cli\statusline.cmd") do @echo %~si` in Command Prompt and use the unquoted 8.3 path. If short names are unavailable, move both files to a simple path such as `C:\agy`.
+
+To restore the built-in status line, run `/statusline reset`.
 
 ## Segments
 
@@ -87,6 +101,7 @@ bash tests/run.sh
 | Symptom | Likely cause |
 |---------|--------------|
 | Blank status line | Missing `chmod +x`, `/statusline on` not enabled, or `~` not expanded (use an absolute path) |
+| Windows `exit status 1` or blank line | Use the unquoted `statusline.cmd` path, keep `statusline.sh` beside it, and install Git Bash or set `AGY_STATUSLINE_BASH` to its full `bash.exe` path |
 | Box / tofu icons | Terminal font is not a Nerd Font |
 | `jq: command not found` | `jq` is not installed or not in `PATH` |
 | No Git segment | Working directory is not a Git repository, or `git` failed |

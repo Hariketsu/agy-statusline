@@ -29,15 +29,19 @@ winget install jqlang.jq
 
 ### 2. 安装脚本
 
+Windows 用户请先安装 [Git for Windows](https://gitforwindows.org/)，再在 Git Bash 中运行以下命令。两个文件需放在同一目录下。
+
 ```sh
 git clone https://github.com/Hariketsu/agy-statusline.git
 cd agy-statusline
 mkdir -p ~/.gemini/antigravity-cli
 cp statusline.sh ~/.gemini/antigravity-cli/statusline.sh
 chmod +x ~/.gemini/antigravity-cli/statusline.sh
+# 仅 Windows
+cp statusline.cmd ~/.gemini/antigravity-cli/
 ```
 
-也可以用软链接指向克隆下来的仓库，方便随仓库更新：
+macOS 和 Linux 用户也可以用软链接指向克隆下来的仓库，方便随仓库更新：
 
 ```sh
 ln -sf "$(pwd)/statusline.sh" ~/.gemini/antigravity-cli/statusline.sh
@@ -45,13 +49,23 @@ ln -sf "$(pwd)/statusline.sh" ~/.gemini/antigravity-cli/statusline.sh
 
 ### 3. 在 Antigravity CLI 中启用
 
-在 `agy` 里执行：
+macOS 和 Linux 用户在 `agy` 里执行：
 
 ```text
 /statusline ~/.gemini/antigravity-cli/statusline.sh
 ```
 
-如果 `~` 未展开，改用绝对路径（如 `/Users/<username>/.gemini/antigravity-cli/statusline.sh`）。需要恢复默认状态栏时运行 `/statusline reset`。
+如果 `~` 未展开，改用绝对路径。
+
+Windows 用户请使用 `statusline.cmd` 的绝对路径，将 `Alex` 换成自己的用户名。
+
+```text
+/statusline C:\Users\Alex\.gemini\antigravity-cli\statusline.cmd
+```
+
+**Windows 下请勿在 `statusLine.command` 中加双引号。** Antigravity CLI 1.5.31 及更早版本调用 `cmd /c` 时会把 `"` 转义成 `\"`，导致带引号的命令执行失败。如果路径含空格或特殊字符，请在命令提示符中运行 `for %i in ("%USERPROFILE%\.gemini\antigravity-cli\statusline.cmd") do @echo %~si`，使用输出的 8.3 短路径，不加引号。若系统未生成短路径，可将两个文件移至 `C:\agy` 等简单目录。
+
+需要恢复默认状态栏时运行 `/statusline reset`。
 
 ## 显示内容
 
@@ -87,6 +101,7 @@ bash tests/run.sh
 | 现象 | 可能原因 |
 |------|----------|
 | 状态栏空白 | 未执行 `chmod +x`、未运行 `/statusline on`，或路径中的 `~` 未展开（改用绝对路径） |
+| Windows 报 `exit status 1` 或状态栏空白 | 使用不带引号的 `statusline.cmd` 路径，确认同目录下有 `statusline.sh`，并安装 Git Bash 或将 `AGY_STATUSLINE_BASH` 设为其 `bash.exe` 的完整路径 |
 | 图标显示为方框 | 终端未启用 Nerd Font |
 | `jq: command not found` | `jq` 未安装或不在 `PATH` 中 |
 | 无 Git 段 | 当前目录不在 Git 仓库中，或 `git` 执行失败 |
