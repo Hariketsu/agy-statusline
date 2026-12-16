@@ -66,10 +66,11 @@ jobs:
                       dir := filepath.Join(t.TempDir(), name)
                       if err := os.Mkdir(dir, 0755); err != nil { t.Fatal(err) }
                       cmdPath := filepath.Join(dir, "statusline.cmd")
-                      check := func(code int, want string) {
+                      check := func(code int, want string, env []string) {
                           t.Helper()
                           cmd := exec.Command("cmd", "/c", cmdPath)
                           cmd.Dir = dir
+                          cmd.Env = env
                           cmd.Stdin = strings.NewReader(`{"model":{"display_name":"Gemini 4 Neon"}}`)
                           var stderr bytes.Buffer
                           cmd.Stderr = &stderr
@@ -91,19 +92,26 @@ jobs:
                           if err != nil { t.Fatal(err) }
                           if err := os.WriteFile(filepath.Join(dir, file), data, 0644); err != nil { t.Fatal(err) }
                       }
-                      check(0, "Gemini 4 Neon")
+                      check(0, "Gemini 4 Neon", nil)
 
                       // A local bash.exe must never be selected, even via the override.
                       local := filepath.Join(dir, "bash.exe")
                       if err := os.WriteFile(local, nil, 0644); err != nil { t.Fatal(err) }
-                      t.Setenv("AGY_STATUSLINE_BASH", local)
-                      for _, key := range []string{"ProgramFiles", "ProgramFiles(x86)", "LocalAppData", "SCOOP", "USERPROFILE"} {
-                          t.Setenv(key, dir)
+                      isolatedEnv := []string{
+                          "SystemRoot=" + os.Getenv("SystemRoot"),
+                          "ComSpec=" + os.Getenv("ComSpec"),
+                          "PATHEXT=" + os.Getenv("PATHEXT"),
+                          "PATH=" + filepath.Join(os.Getenv("SystemRoot"), "System32"),
+                          "AGY_STATUSLINE_BASH=" + local,
+                          "ProgramFiles=" + dir,
+                          "ProgramFiles(x86)=" + dir,
+                          "LocalAppData=" + dir,
+                          "SCOOP=" + dir,
+                          "USERPROFILE=" + dir,
                       }
-                      t.Setenv("PATH", filepath.Join(os.Getenv("SystemRoot"), "System32"))
-                      check(127, "Git Bash")
+                      check(127, "Git Bash", isolatedEnv)
                       if err := os.Remove(filepath.Join(dir, "statusline.sh")); err != nil { t.Fatal(err) }
-                      check(1, "statusline.sh")
+                      check(1, "statusline.sh", isolatedEnv)
                   })
               }
           }
