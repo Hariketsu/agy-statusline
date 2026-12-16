@@ -18,6 +18,7 @@ jobs:
         run: bash -n statusline.sh tests/run.sh
 
       - name: Run ShellCheck
+        if: runner.os == 'Linux'
         run: shellcheck statusline.sh tests/run.sh
 
       - name: Run smoke tests
@@ -74,7 +75,7 @@ jobs:
                           cmd.Stderr = &stderr
                           out, err := cmd.Output()
                           if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != code {
-                              t.Fatalf("expected exit %d, got %v, stderr %q", code, err, stderr.Bytes())
+                              t.Fatalf("expected exit %d, got %v, stdout %q, stderr %q", code, err, out, stderr.Bytes())
                           }
                           if code == 0 {
                               if !strings.Contains(string(out), want) { t.Fatalf("stdout %q, stderr %q", out, stderr.Bytes()) }

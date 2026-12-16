@@ -42,11 +42,12 @@ exit /b %ERRORLEVEL%
 :check_bash
 if not defined AGY_BASH exit /b
 for %%i in ("%AGY_BASH%") do set "AGY_BASH=%%~fi"
+for %%i in ("%AGY_BASH%") do set "AGY_BASH_DIR=%%~dpi"
 if not exist "%AGY_BASH%" goto reject
 if exist "%AGY_BASH%\*" goto reject
 if not "%AGY_BASH:\System32\=%"=="%AGY_BASH%" goto reject
 if not "%AGY_BASH:\WindowsApps\=%"=="%AGY_BASH%" goto reject
-for %%i in ("%AGY_BASH%") do if /i "%%~dpi"=="%AGY_CWD%" goto reject
+if /i "%AGY_BASH_DIR%"=="%AGY_CWD%" goto reject
 exit /b
 
 :reject
