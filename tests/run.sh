@@ -351,6 +351,66 @@ out=$(AGY_CLI_AUTO_COMPACT_OVERRIDE=50K render '{
 }')
 expect_has "effective limit uses current input sum and clamps overage" "$out" "$GAUGE_FULL 100%/50k"
 
+# agy 1.5.30+ computes used_percentage against the active compaction ceiling (e.g. 512k)
+# while keeping context_window_size at nominal capacity (1M) without emitting max_context_tokens.
+out=$(render '{
+  "context_window": {
+    "context_window_size": 1048576,
+    "total_input_tokens": 101347,
+    "used_percentage": 19.7943359375,
+    "remaining_percentage": 80.2056640625
+  }
+}')
+expect_has "infers 512k effective limit from agy 1.5.30+ payload" "$out" "$GAUGE_EMPTY 20%/512k"
+
+raw=$(render_raw '{
+  "context_window": {
+    "context_window_size": 1048576,
+    "total_input_tokens": 475000,
+    "used_percentage": 92.7734375,
+    "remaining_percentage": 7.2265625
+  }
+}')
+expect_has "inferred 512k limit drives danger color" "$raw" $'\033[38;2;204;36;29m'"$GAUGE_FULL 93%/512k"
+
+out=$(render '{
+  "context_window": {
+    "context_window_size": 1048576,
+    "total_input_tokens": 530000,
+    "used_percentage": 103.515625,
+    "remaining_percentage": -3.515625
+  }
+}')
+expect_has "inferred 512k limit clamps over-100% usage" "$out" "$GAUGE_FULL 100%/512k"
+
+out=$(render '{
+  "context_window": {
+    "context_window_size": 1048576,
+    "total_input_tokens": 127018,
+    "used_percentage": 12.113380432128906,
+    "remaining_percentage": 87.8866195678711
+  }
+}')
+expect_has "pre-1.5.30 nominal percentage keeps 1M denominator" "$out" "$GAUGE_EMPTY 12%/1M"
+
+out=$(render '{
+  "context_window": {
+    "context_window_size": 1000000,
+    "total_input_tokens": 125000,
+    "used_percentage": 13
+  }
+}')
+expect_has "rounded integer nominal percentage does not shrink 1M limit" "$out" "$GAUGE_EMPTY 13%/1M"
+
+out=$(render '{
+  "context_window": {
+    "context_window_size": 1000000,
+    "total_input_tokens": 122500,
+    "used_percentage": 12.3
+  }
+}')
+expect_has "rounded 1-decimal nominal percentage does not shrink 1M limit" "$out" "$GAUGE_EMPTY 12%/1M"
+
 # --- 13. Quota edge cases: unknown/Orchestrator, empty model.id, disabled ---
 out=$(render '{
   "model": {"id": "Orchestrator", "display_name": "Orchestrator"},

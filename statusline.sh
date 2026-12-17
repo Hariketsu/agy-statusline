@@ -183,6 +183,24 @@ extract() {
         end
       | if finite_number and . >= 1 then round else null end;
 
+    def abs:
+      if . < 0 then -. else . end;
+    def inferred_limit(nominal; total; pct):
+      if nominal > 0 and total > 0 and pct != null and pct > 0 then
+        (total * 100 / nominal) as $nominal_pct
+        | (if pct == (pct | floor) then 0.500001
+           elif (((pct * 10) - (pct * 10 | round)) | abs) < 1e-6 then 0.050001
+           elif (((pct * 100) - (pct * 100 | round)) | abs) < 1e-6 then 0.005001
+           else 0.0001
+           end) as $tol
+        | if ((pct - $nominal_pct) | abs) > $tol then
+            (total * 100 / pct | round) as $inferred
+            | if $inferred >= 1 and $inferred < nominal then $inferred else null end
+          else null
+          end
+      else null
+      end;
+
     def context_fields:
       (.context_window_size | uint // 0) as $nominal
       | (.used_percentage | if finite_number then . else null end) as $reported_pct
@@ -194,7 +212,9 @@ extract() {
         then null, null, null
         else
           (([.max_context_tokens, .auto_compact_limit] | map(uint | select(. != null and . > 0)) | first)
-            // compact_override($nominal) // $nominal) as $limit
+            // compact_override($nominal)
+            // inferred_limit($nominal; $total; $reported_pct)
+            // $nominal) as $limit
           | (if $nominal > 0 then [$nominal, $limit] | min else $limit end) as $effective
           | (if $total > 0 then $total else $current end) as $count
           | (if $effective == $nominal and $reported_pct != null then
